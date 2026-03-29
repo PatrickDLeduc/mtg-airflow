@@ -1,0 +1,10 @@
+# Airflow
+logs/
+**/__pycache__/
+
+# Docker
+*.pyc
+
+# OS
+Thumbs.db
+.DS_Store

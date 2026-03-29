@@ -1,0 +1,136 @@
+# MTG Commander Price Alert Pipeline - Airflow Setup
+# Uses LocalExecutor (no Redis/Celery needed) for lightweight local dev
+# Two Postgres instances: one for Airflow metadata, one for app data (card prices)
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.10.4
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-metadata-db/airflow
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+    # Connection to the app database (card prices) - available in DAGs
+    AIRFLOW__CONNECTIONS__MTG_POSTGRES: postgresql://mtg:mtg@mtg-app-db:5432/mtg_prices
+    # Install extra Python packages at container startup
+    _PIP_ADDITIONAL_REQUIREMENTS: >-
+      requests
+      psycopg2-binary
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./include:/opt/airflow/include
+  depends_on:
+    airflow-metadata-db:
+      condition: service_healthy
+    mtg-app-db:
+      condition: service_healthy
+
+services:
+  # ------------------------------------------------------------------
+  # DATABASE 1: Airflow metadata (DAG runs, task instances, logs, etc.)
+  # ------------------------------------------------------------------
+  airflow-metadata-db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    ports:
+      - "5433:5432"
+    volumes:
+      - airflow-metadata-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 5
+
+  # ------------------------------------------------------------------
+  # DATABASE 2: App data (card prices, deltas, watchlist)
+  # ------------------------------------------------------------------
+  mtg-app-db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: mtg
+      POSTGRES_PASSWORD: mtg
+      POSTGRES_DB: mtg_prices
+    ports:
+      - "5434:5432"
+    volumes:
+      - mtg-app-db-volume:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mtg"]
+      interval: 5s
+      retries: 5
+
+  # ------------------------------------------------------------------
+  # AIRFLOW WEBSERVER (UI at http://localhost:8080)
+  # ------------------------------------------------------------------
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: always
+
+  # ------------------------------------------------------------------
+  # AIRFLOW SCHEDULER (picks up and runs DAGs)
+  # ------------------------------------------------------------------
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\""]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: always
+
+  # ------------------------------------------------------------------
+  # AIRFLOW TRIGGERER (for async/deferred tasks - good to have)
+  # ------------------------------------------------------------------
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type TriggererJob --hostname \"$${HOSTNAME}\""]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    restart: always
+
+  # ------------------------------------------------------------------
+  # INIT: runs once to set up the DB schema + create admin user
+  # ------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create \
+          --username admin \
+          --password admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com &&
+        echo "Airflow init complete!"
+    environment:
+      <<: *airflow-common-env
+    depends_on:
+      airflow-metadata-db:
+        condition: service_healthy
+
+volumes:
+  airflow-metadata-db-volume:
+  mtg-app-db-volume:
